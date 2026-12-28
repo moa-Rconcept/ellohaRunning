@@ -25,17 +25,25 @@ function rateLimit(PDO $db, string $key, int $max=10): void {
 }
 function signedIn(int $id): void { session_regenerate_id(true); $_SESSION=['uid'=>$id,'csrf'=>bin2hex(random_bytes(32))]; }
 function raceFormats(array $r): array { return array_values(array_filter(array_map('trim',str_contains($r['formats'],' / ')?explode(' / ',$r['formats']):preg_split('/(?<=km)\s*,\s*|;\s*/i',$r['formats'])))); }
+$diagnosticStage='CONFIG';
 try {
     // Configuration jamais dans le dossier servi par le web ni dans Git.
     $file=dirname(__DIR__,3).'/.elloha-running-private/config.json';
     if(!is_readable($file)) reject('La configuration de la base n’est pas encore disponible.',503);
     $config=json_decode(file_get_contents($file),true,512,JSON_THROW_ON_ERROR);
     if (empty($_SERVER['HTTPS']) || strtolower((string)$_SERVER['HTTPS'])==='off') reject('Connexion HTTPS obligatoire.',403);
+    $diagnosticStage='DB_CONNECT';
     $db=new PDO('mysql:host='.$config['host'].';port=3306;dbname='.$config['name'].';charset=utf8mb4',$config['user'],$config['password'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC,PDO::ATTR_EMULATE_PREPARES=>false]);
-    foreach (explode(";\n",file_get_contents(__DIR__.'/schema.sql')) as $sql) if(trim($sql)!=='') $db->exec($sql);
-    session_name('ELLOHARUN'); session_set_cookie_params(['lifetime'=>0,'path'=>'/','secure'=>true,'httponly'=>true,'samesite'=>'Strict']); ini_set('session.use_strict_mode','1'); session_start();
+    $schema=file_get_contents(__DIR__.'/schema.sql');
+    if($schema===false) throw new RuntimeException('Schema unavailable');
+    foreach (explode(";\n",$schema) as $step=>$sql) if(trim($sql)!==''){
+        $diagnosticStage='SCHEMA_'.($step+1); $db->exec($sql);
+    }
+    $diagnosticStage='SESSION';
+    session_name('ELLOHARUN'); session_set_cookie_params(['lifetime'=>0,'path'=>'/','secure'=>true,'httponly'=>true,'samesite'=>'Strict']); ini_set('session.use_strict_mode','1'); if(!session_start()) throw new RuntimeException('Session unavailable');
     $_SESSION['csrf']??=bin2hex(random_bytes(32));
     $me=isset($_SESSION['uid'])?run($db,'SELECT id,name,email,role FROM er_users WHERE id=? AND active=1',[$_SESSION['uid']])->fetch():false; $me=$me?:null;
+    $diagnosticStage='AUTH';
     $action=$_GET['action']??'state';
     if (!is_string($action)) reject('Action inconnue.',404);
     $body=[];
@@ -75,10 +83,12 @@ try {
         if(!$i||!hash_equals($i['token_hash'],hash('sha256',$token))){$db->rollBack();reject('Invitation incorrecte ou expirée.',403);}
         run($db,'INSERT INTO er_users (email,name,password_hash) VALUES (?,?,?)',[$email,$i['name'],password_hash($password,PASSWORD_DEFAULT)]);$id=(int)$db->lastInsertId();run($db,'DELETE FROM er_invites WHERE email=?',[$email]);$db->commit();signedIn($id);reply(['ok'=>true]);
     }
+    $diagnosticStage='CATALOG';
     $base=json_decode(file_get_contents(__DIR__.'/catalog.json'),true,512,JSON_THROW_ON_ERROR); $races=[];
     foreach($base as $r) $races[$r['id']]=$r;
     foreach(run($db,'SELECT id,payload FROM er_races') as $row){$r=json_decode($row['payload'],true,512,JSON_THROW_ON_ERROR);$r['id']=$row['id'];$races[$r['id']]=$r;}
     if($action==='state'){
+        $diagnosticStage='STATE';
         foreach($races as &$r){$r['votes']=[];$r['coord']=null;$r['engagedCount']=0;}unset($r);
         foreach(run($db,'SELECT race_id,COUNT(*) n FROM er_votes WHERE choice=\'yes\' GROUP BY race_id') as $v) if(isset($races[$v['race_id']]))$races[$v['race_id']]['engagedCount']=(int)$v['n'];
         if($me){
@@ -88,6 +98,7 @@ try {
         foreach(run($db,'SELECT race_id,url FROM er_posters') as $p) if(isset($races[$p['race_id']])){ $r=&$races[$p['race_id']];$r['posterAlternates']=array_values(array_unique(array_filter(array_merge([$r['poster']??''],$r['posterAlternates']??[]))));$r['poster']=$p['url'];$r['posterOverride']=true;$r['posterEditionUnknown']=true;$r['posterSource']=$p['url'];$r['photo']=false;unset($r); }
         reply(['races'=>array_values($races),'me'=>$me?['name'=>$me['name'],'role'=>$me['role']]:['name'=>'Visiteur'],'authenticated'=>(bool)$me,'csrf'=>$_SESSION['csrf'],'setup'=>(run($db,"SELECT value FROM er_settings WHERE name='setup'")->fetchColumn()!=='done')&&!empty($config['setup_token_hash'])]);
     }
+    $diagnosticStage='WRITE';
     $me=requireMember($me); $uid=(int)$me['id'];
     if($action==='race'){
         $r=['id'=>bin2hex(random_bytes(16)),'title'=>textField($body,'title',100,true),'city'=>textField($body,'city',80,true),'date'=>textField($body,'date',10,true),'type'=>textField($body,'type',10,true),'formats'=>textField($body,'formats',200,true),'price'=>textField($body,'price',80),'source'=>linkField($body,'source'),'poster'=>linkField($body,'poster'),'description'=>textField($body,'description',3000),'verified'=>false];
@@ -118,4 +129,17 @@ try {
         $url=linkField($body,'url');if(!$url)reject('Lien requis.');run($db,'INSERT INTO er_posters(race_id,url) VALUES (?,?) ON DUPLICATE KEY UPDATE url=VALUES(url)',[$id,$url]);
     }else reject('Action inconnue.',404);
     $db->commit();reply(['ok'=>true]);
-}catch(Throwable $e){if(isset($db)&&$db->inTransaction())$db->rollBack();error_log('elloha-running API: '.get_class($e).' / '.$e->getCode());reject('Service temporairement indisponible. Réessaie plus tard.',503);}
+}catch(Throwable $e){
+    if(isset($db)&&$db->inTransaction())$db->rollBack();
+    $driverCode=$e instanceof PDOException ? ($e->errorInfo[1]??null) : null;
+    $code='ER_'.$diagnosticStage.'_'.(is_numeric($driverCode)?(int)$driverCode:'ERROR');
+    error_log('elloha-running API: '.$code.' / '.get_class($e).' / '.$e->getCode());
+    // Aucun identifiant, mot de passe, DSN, chemin ni détail SQL dans le retour public.
+    $message=match($diagnosticStage){
+        'DB_CONNECT'=>'Connexion à la base indisponible.',
+        'SESSION'=>'Session du club indisponible.',
+        default=>'Service du club temporairement indisponible.'
+    };
+    reply(['error'=>$message.' ('.$code.')','diagnostic'=>$code],503);
+}
+

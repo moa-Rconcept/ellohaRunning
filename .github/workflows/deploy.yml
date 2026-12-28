@@ -91,3 +91,23 @@ jobs:
             -oHostKeyAlgorithms=ssh-ed25519 -oConnectTimeout=20 \
             -oServerAliveInterval=20 -oServerAliveCountMax=3 \
             -P 22 -b "$tmpdir/batch" "$FTP_USER@$FTP_HOST"
+      - name: Tester le service MySQL en production
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+          status=$(curl -sS --connect-timeout 15 --max-time 30 --retry 2 --retry-delay 5 -o "$tmp" -w '%{http_code}' 'https://elloha-running.wrconcept.fr/api/index.php?action=state')
+          python3 - "$status" "$tmp" <<'CHECK'
+          import json, sys, re
+          status=sys.argv[1]
+          try:
+              with open(sys.argv[2]) as f: data=json.load(f)
+          except (ValueError, OSError):
+              raise SystemExit(f'API inaccessible (HTTP {status}), réponse JSON absente.')
+          if status!='200' or not isinstance(data.get('races'),list) or len(data['races'])<92:
+              code=data.get('diagnostic','')
+              if not isinstance(code,str) or not re.fullmatch(r'ER_[A-Z0-9_]+',code): code='INDISPONIBLE'
+              raise SystemExit(f'API non opérationnelle (HTTP {status}) : {code}')
+          print(f"API MySQL opérationnelle : {len(data['races'])} courses. Initialisation administrateur disponible : {bool(data.get('setup'))}.")
+          CHECK
