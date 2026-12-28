@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+require_once __DIR__.'/pps.php';
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 header('X-Content-Type-Options: nosniff');
@@ -89,17 +90,34 @@ try {
     foreach(run($db,'SELECT id,payload FROM er_races') as $row){$r=json_decode($row['payload'],true,512,JSON_THROW_ON_ERROR);$r['id']=$row['id'];$races[$r['id']]=$r;}
     if($action==='state'){
         $diagnosticStage='STATE';
+        $today=(new DateTimeImmutable('now',new DateTimeZone('Europe/Paris')))->format('Y-m-d');
+        $profile=$me?ppsProfile(run($db,'SELECT pps_number AS `number`,issued_on,share_number FROM er_pps WHERE user_id=?',[$me['id']])->fetch()?:null,$today):null;
         foreach($races as &$r){$r['votes']=[];$r['coord']=null;$r['engagedCount']=0;}unset($r);
         foreach(run($db,'SELECT race_id,COUNT(*) n FROM er_votes WHERE choice=\'yes\' GROUP BY race_id') as $v) if(isset($races[$v['race_id']]))$races[$v['race_id']]['engagedCount']=(int)$v['n'];
         if($me){
-            foreach(run($db,'SELECT v.*,u.name FROM er_votes v JOIN er_users u ON u.id=v.user_id WHERE u.active=1') as $v) if(isset($races[$v['race_id']]))$races[$v['race_id']]['votes'][]=['name'=>$v['name'],'mine'=>(int)$v['user_id']===(int)$me['id'],'choice'=>$v['choice'],'distance'=>$v['distance']];
+            foreach(run($db,'SELECT v.*,u.name,p.pps_number AS `number`,p.issued_on,p.share_number,c.user_id referent_id FROM er_votes v JOIN er_users u ON u.id=v.user_id LEFT JOIN er_pps p ON p.user_id=v.user_id LEFT JOIN er_coord c ON c.race_id=v.race_id WHERE u.active=1') as $v) if(isset($races[$v['race_id']])){
+                $isMe=(int)$v['user_id']===(int)$me['id']; $isReferent=(int)$v['referent_id']===(int)$me['id'];
+                $vote=['name'=>$v['name'],'mine'=>$isMe,'choice'=>$v['choice'],'distance'=>$v['distance']];
+                $vote+=ppsVoteInfo($v,$races[$v['race_id']],$isMe,$isReferent);
+                $races[$v['race_id']]['votes'][]=$vote;
+            }
         }
         foreach(run($db,'SELECT c.*,u.name FROM er_coord c JOIN er_users u ON u.id=c.user_id') as $c) if(isset($races[$c['race_id']]))$races[$c['race_id']]['coord']=['name'=>$me?$c['name']:'Référent désigné','mine'=>$me&&(int)$c['user_id']===(int)$me['id'],'stage'=>$c['stage'],'deadline'=>$me?($c['deadline']??''):'','logistics'=>$me?$c['logistics']:''];
         foreach(run($db,'SELECT race_id,url FROM er_posters') as $p) if(isset($races[$p['race_id']])){ $r=&$races[$p['race_id']];$r['posterAlternates']=array_values(array_unique(array_filter(array_merge([$r['poster']??''],$r['posterAlternates']??[]))));$r['poster']=$p['url'];$r['posterOverride']=true;$r['posterEditionUnknown']=true;$r['posterSource']=$p['url'];$r['photo']=false;unset($r); }
-        reply(['races'=>array_values($races),'me'=>$me?['name'=>$me['name'],'role'=>$me['role']]:['name'=>'Visiteur'],'authenticated'=>(bool)$me,'csrf'=>$_SESSION['csrf'],'setup'=>(run($db,"SELECT value FROM er_settings WHERE name='setup'")->fetchColumn()!=='done')&&!empty($config['setup_token_hash'])]);
+        reply(['races'=>array_values($races),'me'=>$me?['name'=>$me['name'],'role'=>$me['role'],'pps'=>$profile]:['name'=>'Visiteur'],'authenticated'=>(bool)$me,'csrf'=>$_SESSION['csrf'],'setup'=>(run($db,"SELECT value FROM er_settings WHERE name='setup'")->fetchColumn()!=='done')&&!empty($config['setup_token_hash'])]);
     }
     $diagnosticStage='WRITE';
     $me=requireMember($me); $uid=(int)$me['id'];
+    if($action==='pps'){
+        if(($body['remove']??false)===true){run($db,'DELETE FROM er_pps WHERE user_id=?',[$uid]);reply(['ok'=>true]);}
+        $number=textField($body,'number',80,true); $issued=textField($body,'issuedOn',10,true);
+        $today=(new DateTimeImmutable('now',new DateTimeZone('Europe/Paris')))->format('Y-m-d');
+        if(!validDate($issued)||$issued<'2026-01-15'||$issued>$today)reject('Renseigne la date de délivrance de ton Pass PPS annuel, entre le 15/01/2026 et aujourd’hui.');
+        if(!preg_match('/^[A-Za-z0-9][A-Za-z0-9 -]{0,79}$/D',$number))reject('Numéro de PPS invalide.');
+        $share=($body['shareNumber']??false)===true?1:0;
+        run($db,'INSERT INTO er_pps(user_id,pps_number,issued_on,share_number) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE pps_number=VALUES(pps_number),issued_on=VALUES(issued_on),share_number=VALUES(share_number)',[$uid,$number,$issued,$share]);
+        reply(['ok'=>true]);
+    }
     if($action==='race'){
         $r=['id'=>bin2hex(random_bytes(16)),'title'=>textField($body,'title',100,true),'city'=>textField($body,'city',80,true),'date'=>textField($body,'date',10,true),'type'=>textField($body,'type',10,true),'formats'=>textField($body,'formats',200,true),'price'=>textField($body,'price',80),'source'=>linkField($body,'source'),'poster'=>linkField($body,'poster'),'description'=>textField($body,'description',3000),'verified'=>false];
         $deadline=textField($body,'deadline',10);if(!validDate($r['date'])||!in_array($r['type'],['Route','Trail','Autre'],true)||($deadline!==''&&(!validDate($deadline)||$deadline>$r['date'])))reject('Date ou type invalide.');
