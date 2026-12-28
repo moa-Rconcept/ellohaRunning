@@ -17,4 +17,12 @@ check(ppsVoteInfo(array_replace($p,['share_number'=>0]),$r,false,true),['ppsStat
 check(ppsVoteInfo(array_replace($p,['choice'=>'maybe']),$r,false,true),[]);
 check(ppsVoteInfo($p,['date'=>'2027-03-01','monthOnly'=>true],false,true),['ppsStatus'=>'uncertain']);
 check(ppsVoteInfo($p,['date'=>'2027-03-21'],false,true),['ppsStatus'=>'expired']);
+$official=['number'=>'TEST-PPS','issued_on'=>null,'expires_on'=>'2027-02-11','share_number'=>1,'choice'=>'yes'];
+check(ppsProfile($official,'2026-12-28')['expiresOn'],'2027-02-11');
+check(ppsProfile($official,'2026-12-28')['issuedOn'],null);
+check(ppsStatus($official,'2027-02-10'),'valid');
+check(ppsStatus($official,'2027-02-11'),'expired');
+check(ppsVoteInfo($official,['date'=>'2027-02-01','monthOnly'=>true],false,true),['ppsStatus'=>'uncertain']);
+check(ppsVoteInfo($official,['date'=>'2027-02-10'],false,true),['ppsStatus'=>'valid','ppsNumber'=>'TEST-PPS']);
+check(ppsStoredExpiry(array_replace($p,['expires_on'=>'2027-03-19'])),'2027-03-19');
 echo "OK : validité PPS, échéances et accès au numéro.\n";

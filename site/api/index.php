@@ -40,6 +40,14 @@ try {
     foreach (explode(";\n",$schema) as $step=>$sql) if(trim($sql)!==''){
         $diagnosticStage='SCHEMA_'.($step+1); $db->exec($sql);
     }
+    // Migration non destructive de la première version PPS, déjà déployée.
+    $diagnosticStage='PPS_SCHEMA';
+    if(!$db->query("SHOW COLUMNS FROM er_pps LIKE 'expires_on'")->fetch()){
+        try{$db->exec('ALTER TABLE er_pps ADD COLUMN expires_on DATE NULL AFTER issued_on');}
+        catch(PDOException $e){if((int)($e->errorInfo[1]??0)!==1060)throw $e;}
+    }
+    $issuedColumn=$db->query("SHOW COLUMNS FROM er_pps LIKE 'issued_on'")->fetch();
+    if(($issuedColumn['Null']??'')==='NO')$db->exec('ALTER TABLE er_pps MODIFY COLUMN issued_on DATE NULL');
     $diagnosticStage='SESSION';
     session_name('ELLOHARUN'); session_set_cookie_params(['lifetime'=>0,'path'=>'/','secure'=>true,'httponly'=>true,'samesite'=>'Strict']); ini_set('session.use_strict_mode','1'); if(!session_start()) throw new RuntimeException('Session unavailable');
     $_SESSION['csrf']??=bin2hex(random_bytes(32));
@@ -91,13 +99,16 @@ try {
     if($action==='state'){
         $diagnosticStage='STATE';
         $today=(new DateTimeImmutable('now',new DateTimeZone('Europe/Paris')))->format('Y-m-d');
-        $profile=$me?ppsProfile(run($db,'SELECT pps_number AS `number`,issued_on,share_number FROM er_pps WHERE user_id=?',[$me['id']])->fetch()?:null,$today):null;
-        foreach($races as &$r){$r['votes']=[];$r['coord']=null;$r['engagedCount']=0;}unset($r);
-        foreach(run($db,'SELECT race_id,COUNT(*) n FROM er_votes WHERE choice=\'yes\' GROUP BY race_id') as $v) if(isset($races[$v['race_id']]))$races[$v['race_id']]['engagedCount']=(int)$v['n'];
+        $profile=$me?ppsProfile(run($db,'SELECT pps_number AS `number`,issued_on,expires_on,share_number FROM er_pps WHERE user_id=?',[$me['id']])->fetch()?:null,$today):null;
+        foreach($races as &$r){$r['votes']=[];$r['coord']=null;$r['intentCount']=0;$r['engagedCount']=0;$r['registeredCount']=0;$r['approved']=false;}unset($r);
+        foreach(run($db,'SELECT v.race_id,COUNT(*) n FROM er_votes v JOIN er_users u ON u.id=v.user_id WHERE v.choice=\'yes\' AND u.active=1 GROUP BY v.race_id') as $v) if(isset($races[$v['race_id']]))$races[$v['race_id']]['intentCount']=$races[$v['race_id']]['engagedCount']=(int)$v['n'];
+        foreach(run($db,'SELECT race_id FROM er_approvals') as $a) if(isset($races[$a['race_id']]))$races[$a['race_id']]['approved']=true;
+        foreach(run($db,'SELECT g.race_id,COUNT(*) n FROM er_registrations g JOIN er_users u ON u.id=g.user_id WHERE u.active=1 GROUP BY g.race_id') as $g) if(isset($races[$g['race_id']]))$races[$g['race_id']]['registeredCount']=(int)$g['n'];
         if($me){
-            foreach(run($db,'SELECT v.*,u.name,p.pps_number AS `number`,p.issued_on,p.share_number,c.user_id referent_id FROM er_votes v JOIN er_users u ON u.id=v.user_id LEFT JOIN er_pps p ON p.user_id=v.user_id LEFT JOIN er_coord c ON c.race_id=v.race_id WHERE u.active=1') as $v) if(isset($races[$v['race_id']])){
+            foreach(run($db,'SELECT v.*,u.name,p.pps_number AS `number`,p.issued_on,p.expires_on,p.share_number,c.user_id referent_id,g.user_id registered_uid FROM er_votes v JOIN er_users u ON u.id=v.user_id LEFT JOIN er_pps p ON p.user_id=v.user_id LEFT JOIN er_coord c ON c.race_id=v.race_id LEFT JOIN er_registrations g ON g.race_id=v.race_id AND g.user_id=v.user_id WHERE u.active=1') as $v) if(isset($races[$v['race_id']])){
                 $isMe=(int)$v['user_id']===(int)$me['id']; $isReferent=(int)$v['referent_id']===(int)$me['id'];
-                $vote=['name'=>$v['name'],'mine'=>$isMe,'choice'=>$v['choice'],'distance'=>$v['distance']];
+                $vote=['name'=>$v['name'],'mine'=>$isMe,'choice'=>$v['choice'],'distance'=>$v['distance'],'registered'=>$v['registered_uid']!==null&&$races[$v['race_id']]['approved']];
+                if($isReferent||$me['role']==='admin')$vote['registrationId']=(int)$v['user_id'];
                 $vote+=ppsVoteInfo($v,$races[$v['race_id']],$isMe,$isReferent);
                 $races[$v['race_id']]['votes'][]=$vote;
             }
@@ -110,12 +121,14 @@ try {
     $me=requireMember($me); $uid=(int)$me['id'];
     if($action==='pps'){
         if(($body['remove']??false)===true){run($db,'DELETE FROM er_pps WHERE user_id=?',[$uid]);reply(['ok'=>true]);}
-        $number=textField($body,'number',80,true); $issued=textField($body,'issuedOn',10,true);
+        $number=textField($body,'number',80,true); $issued=textField($body,'issuedOn',10); $expiry=textField($body,'expiresOn',10);
         $today=(new DateTimeImmutable('now',new DateTimeZone('Europe/Paris')))->format('Y-m-d');
-        if(!validDate($issued)||$issued<'2026-01-15'||$issued>$today)reject('Renseigne la date de délivrance de ton Pass PPS annuel, entre le 15/01/2026 et aujourd’hui.');
+        if($issued!==''&&(!validDate($issued)||$issued<'2026-01-15'||$issued>$today))reject('Date de délivrance invalide.');
+        if($expiry===''&&$issued!=='')$expiry=ppsExpiry($issued); // Compatibilité avec l’ancien formulaire.
+        if(!validDate($expiry)||$expiry<'2026-01-15'||$expiry>ppsExpiry($today)||($issued!==''&&$expiry<=$issued))reject('Renseigne la date « Expire le » inscrite sur ton Pass PPS.');
         if(!preg_match('/^[A-Za-z0-9][A-Za-z0-9 -]{0,79}$/D',$number))reject('Numéro de PPS invalide.');
         $share=($body['shareNumber']??false)===true?1:0;
-        run($db,'INSERT INTO er_pps(user_id,pps_number,issued_on,share_number) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE pps_number=VALUES(pps_number),issued_on=VALUES(issued_on),share_number=VALUES(share_number)',[$uid,$number,$issued,$share]);
+        run($db,'INSERT INTO er_pps(user_id,pps_number,issued_on,expires_on,share_number) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE pps_number=VALUES(pps_number),issued_on=VALUES(issued_on),expires_on=VALUES(expires_on),share_number=VALUES(share_number)',[$uid,$number,$issued?:null,$expiry,$share]);
         reply(['ok'=>true]);
     }
     if($action==='race'){
@@ -126,8 +139,9 @@ try {
     $id=textField($body,'id',100,true); if(!isset($races[$id]))reject('Course inconnue du calendrier partagé.',404);$race=$races[$id];
     // Verrou commun par course : le seuil et l’envoi ne peuvent pas se contredire en cas de requêtes simultanées.
     $db->beginTransaction();run($db,'INSERT IGNORE INTO er_race_locks(race_id) VALUES (?)',[$id]);run($db,'SELECT race_id FROM er_race_locks WHERE race_id=? FOR UPDATE',[$id]);$coord=run($db,'SELECT * FROM er_coord WHERE race_id=?',[$id])->fetch();
+    $approved=(bool)run($db,'SELECT race_id FROM er_approvals WHERE race_id=?',[$id])->fetchColumn();
     if($action==='vote'){
-        if(($coord['stage']??'')==='sent')reject('Liste déjà transmise. Contacte le référent.',409);
+        if($approved||($coord['stage']??'')==='sent')reject('Liste déjà transmise ou validée. Contacte le référent.',409);
         $choice=textField($body,'choice',10,true);$distance=textField($body,'distance',80);
         if(!in_array($choice,['yes','maybe','no','none'],true)||($choice==='yes'&&!in_array($distance,raceFormats($race),true)))reject('Choix ou distance invalide.');
         if($choice==='none')run($db,'DELETE FROM er_votes WHERE race_id=? AND user_id=?',[$id,$uid]);else run($db,'INSERT INTO er_votes (race_id,user_id,choice,distance) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE choice=VALUES(choice),distance=VALUES(distance)',[$id,$uid,$choice,$choice==='yes'?$distance:'']);
@@ -139,9 +153,30 @@ try {
             if(!$coord||(int)$coord['user_id']!==$uid)reject('Action réservée au référent.',403);
             $deadline=textField($body,'deadline',10);$stage=textField($body,'stage',10,true);$logistics=textField($body,'logistics',3000);
             if(($deadline!==''&&(!validDate($deadline)||!($race['monthOnly']??false)&&$deadline>$race['date']))||!in_array($stage,['open','sent'],true))reject('Organisation invalide.');
-            if($stage==='sent'&&(int)run($db,"SELECT COUNT(*) FROM er_votes WHERE race_id=? AND choice='yes'",[$id])->fetchColumn()<5)reject('Il faut cinq engagements fermes.',409);
+            if($approved&&$stage!=='sent')reject('La course est validée : l’administrateur doit d’abord retirer cette validation.',409);
+            if($stage==='sent'&&!$approved&&(int)run($db,"SELECT COUNT(*) FROM er_votes v JOIN er_users u ON u.id=v.user_id WHERE v.race_id=? AND v.choice='yes' AND u.active=1",[$id])->fetchColumn()<5)reject('Il faut cinq intentions fermes.',409);
             run($db,'UPDATE er_coord SET deadline=?,logistics=?,stage=? WHERE race_id=?',[$deadline?:null,$logistics,$stage,$id]);
         }
+    }elseif($action==='approval'){
+        requireAdmin($me);
+        $approve=$body['approved']??null;if(!is_bool($approve))reject('Validation invalide.');
+        if($approve){
+            if(($coord['stage']??'')!=='sent')reject('Le référent doit d’abord transmettre la liste.',409);
+            if((int)run($db,"SELECT COUNT(*) FROM er_votes v JOIN er_users u ON u.id=v.user_id WHERE v.race_id=? AND v.choice='yes' AND u.active=1",[$id])->fetchColumn()<5)reject('Il faut cinq intentions fermes.',409);
+            run($db,'INSERT IGNORE INTO er_approvals(race_id,approved_by) VALUES (?,?)',[$id,$uid]);
+        }else{
+            if(run($db,'SELECT user_id FROM er_registrations WHERE race_id=? LIMIT 1',[$id])->fetchColumn())reject('Retire d’abord les confirmations d’inscription concernées.',409);
+            run($db,'DELETE FROM er_approvals WHERE race_id=?',[$id]);
+        }
+    }elseif($action==='registration'){
+        if($me['role']!=='admin'&&(!$coord||(int)$coord['user_id']!==$uid))reject('Action réservée au référent ou à l’administrateur.',403);
+        if(!$approved)reject('La validation de la direction doit être enregistrée avant les inscriptions.',409);
+        $target=$body['userId']??null;$registered=$body['registered']??null;
+        if(!is_int($target)||$target<1||!is_bool($registered))reject('Confirmation invalide.');
+        if($registered){
+            if(!run($db,"SELECT v.user_id FROM er_votes v JOIN er_users u ON u.id=v.user_id WHERE v.race_id=? AND v.user_id=? AND v.choice='yes' AND u.active=1",[$id,$target])->fetchColumn())reject('Ce coureur n’a pas confirmé son intention.',409);
+            run($db,'INSERT IGNORE INTO er_registrations(race_id,user_id,confirmed_by) VALUES (?,?,?)',[$id,$target,$uid]);
+        }else run($db,'DELETE FROM er_registrations WHERE race_id=? AND user_id=?',[$id,$target]);
     }elseif($action==='poster'){
         if($me['role']!=='admin'&&(!$coord||(int)$coord['user_id']!==$uid))reject('Action réservée au référent ou à l’administrateur.',403);
         $url=linkField($body,'url');if(!$url)reject('Lien requis.');run($db,'INSERT INTO er_posters(race_id,url) VALUES (?,?) ON DUPLICATE KEY UPDATE url=VALUES(url)',[$id,$url]);

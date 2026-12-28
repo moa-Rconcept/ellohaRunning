@@ -8,26 +8,33 @@ function ppsExpiry(string $issued): string {
     $day=min((int)$date->format('d'),(int)(new DateTimeImmutable(sprintf('%04d-%02d-01',$year,$month)))->format('t'));
     return sprintf('%04d-%02d-%02d',$year,$month,$day);
 }
+// L’échéance imprimée sur le Pass est prioritaire. Les anciennes saisies restent utilisables.
+function ppsStoredExpiry(?array $pps): ?string {
+    if(!$pps) return null;
+    if(!empty($pps['expires_on'])) return $pps['expires_on'];
+    return !empty($pps['issued_on'])?ppsExpiry($pps['issued_on']):null;
+}
 function ppsStatus(?array $pps,string $date): string {
-    if(!$pps||empty($pps['issued_on'])) return 'missing';
-    if($date<$pps['issued_on']) return 'before';
-    if($date>=ppsExpiry($pps['issued_on'])) return 'expired';
+    $expiry=ppsStoredExpiry($pps);
+    if(!$expiry) return 'missing';
+    if(!empty($pps['issued_on'])&&$date<$pps['issued_on']) return 'before';
+    if($date>=$expiry) return 'expired';
     return 'valid';
 }
 function ppsProfile(?array $row,string $today): ?array {
-    if(!$row||empty($row['issued_on'])) return null;
-    $expiry=ppsExpiry($row['issued_on']);
-    return ['number'=>$row['number'],'issuedOn'=>$row['issued_on'],'expiresOn'=>$expiry,'shareNumber'=>(bool)$row['share_number'],'status'=>ppsStatus($row,$today),'daysLeft'=>(int)(new DateTimeImmutable($today))->diff(new DateTimeImmutable($expiry))->format('%r%a')];
+    $expiry=ppsStoredExpiry($row);
+    if(!$expiry) return null;
+    return ['number'=>$row['number'],'issuedOn'=>$row['issued_on']??null,'expiresOn'=>$expiry,'shareNumber'=>(bool)$row['share_number'],'status'=>ppsStatus($row,$today),'daysLeft'=>(int)(new DateTimeImmutable($today))->diff(new DateTimeImmutable($expiry))->format('%r%a')];
 }
 function ppsVoteInfo(array $vote,array $race,bool $isMe,bool $isReferent): array {
     if($vote['choice']!=='yes'||(!$isMe&&!$isReferent)) return [];
     $status=ppsStatus($vote,$race['date']);
-    if(!empty($vote['issued_on'])&&($race['monthOnly']??false)){
+    if(ppsStoredExpiry($vote)&&($race['monthOnly']??false)){
         $start=substr($race['date'],0,7).'-01';
         $end=(new DateTimeImmutable($start))->modify('last day of this month')->format('Y-m-d');
         $status=ppsStatus($vote,$start)===ppsStatus($vote,$end)?ppsStatus($vote,$start):'uncertain';
     }
     $result=['ppsStatus'=>$status];
-    if($isReferent&&!$isMe&&!empty($vote['share_number'])&&!empty($vote['issued_on'])&&$status==='valid') $result['ppsNumber']=$vote['number'];
+    if($isReferent&&!$isMe&&!empty($vote['share_number'])&&$status==='valid') $result['ppsNumber']=$vote['number'];
     return $result;
 }

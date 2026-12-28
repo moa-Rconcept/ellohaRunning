@@ -15,7 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Vérifier les courses et les visuels
-        run: python3 tests/check.py
+        run: |
+          python3 tests/check.py
+          python3 tests/participation.py
       - name: Installer le client SFTP et PHP
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sshpass php-cli
       - name: Vérifier la syntaxe PHP
