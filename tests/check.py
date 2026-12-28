@@ -13,3 +13,8 @@ for asset, digest in baseline['assets'].items():
     assert asset in html,f'Référence visuelle perdue: {asset}'
     assert hashlib.sha256((root/'site'/asset).read_bytes()).hexdigest()==digest,f'Visuel modifié: {asset}'
 print(f"OK : {len(races)} courses, {len(baseline['posters'])} affiches conservées, {len(baseline['assets'])} visuels vérifiés.")
+
+catalog=json.loads((root/'site/api/catalog.json').read_text())
+assert catalog==races,'Catalogue API différent du calendrier de référence'
+assert all(not r.get('votes') and not r.get('coord') for r in catalog),'Données individuelles dans le catalogue public'
+print('Catalogue API identique, aucune donnée individuelle dans le catalogue public.')
