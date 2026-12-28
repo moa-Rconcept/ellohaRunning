@@ -1,0 +1,42 @@
+name: Vérifier et déployer sur OVH
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', 'tests/**', '.github/workflows/deploy.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: elloha-running-ovh
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vérifier les courses et les visuels
+        run: python3 tests/check.py
+      - name: Déployer vers le dossier dédié (FTPS)
+        env:
+          FTP_HOST: ${{ secrets.OVH_FTP_HOST }}
+          FTP_USER: ${{ secrets.OVH_FTP_USER }}
+          FTP_PASSWORD: ${{ secrets.OVH_FTP_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$FTP_HOST" || -z "$FTP_USER" || -z "$FTP_PASSWORD" ]]; then
+            echo "::notice::Secrets OVH absents. Déploiement non exécuté."
+            exit 0
+          fi
+          [[ "$FTP_HOST" =~ ^[a-zA-Z0-9.-]+$ ]] || { echo "Hôte FTP invalide"; exit 1; }
+          while IFS= read -r -d '' file; do
+            relative="${file#site/}"
+            curl --fail --silent --show-error --ssl-reqd --ftp-create-dirs \
+              --connect-timeout 20 --max-time 180 --retry 2 \
+              --user "$FTP_USER:$FTP_PASSWORD" --upload-file "$file" \
+              "ftp://$FTP_HOST/public_html/ellohaRunning/$relative"
+          done < <(find site -type f ! -name index.html -print0)
+          curl --fail --silent --show-error --ssl-reqd --ftp-create-dirs \
+            --connect-timeout 20 --max-time 180 --retry 2 \
+            --user "$FTP_USER:$FTP_PASSWORD" --upload-file site/index.html \
+            "ftp://$FTP_HOST/public_html/ellohaRunning/index.html"
